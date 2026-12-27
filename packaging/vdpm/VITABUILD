@@ -7,7 +7,7 @@ url="https://github.com/hypnomalice/VitaCRI"
 license=('MIT')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaCRI/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('7becb611c1286b923b12fbba8b6bb70e843c8531186bb15092db80131221cd39')
 
 build() {
   cd "VitaCRI-${pkgver}"
