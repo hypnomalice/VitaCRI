@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${exec_prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: VitaCRI
+Description: Clean-room MIT-licensed CRIWARE ADX audio, AFS archive, and Sofdec SFD library for PS Vita
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lVitaCRI -lm
+Cflags: -I${includedir}
