@@ -24,6 +24,14 @@ static void put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static const char *get_tmp_dir(void) {
+    const char *t = getenv("TMPDIR");
+    if (!t || !t[0]) t = getenv("TEMP");
+    if (!t || !t[0]) t = getenv("TMP");
+    if (!t || !t[0]) t = "/tmp";
+    return t;
+}
+
 /* Build a valid synthetic stereo looping ADX v4 stream (4 blocks = 128 frames) */
 static size_t build_test_adx(uint8_t *buf, uint8_t channels, uint8_t version, bool looping) {
     memset(buf, 0, 512);
@@ -106,6 +114,47 @@ int main(void) {
     assert(vcri_adx_read_pcm16(adx, pcm, 64u) == 0u);
     vcri_adx_close(adx);
 
+    /* 1b. ADX Type 4 (exponential scale: scale = 1 << (12 - shift)) */
+    {
+        uint8_t adx4[256];
+        memset(adx4, 0, sizeof(adx4));
+        uint16_t coff = 0x30u;
+        uint32_t doff = coff + 4u;
+        put_be16(adx4 + 0, 0x8000u);
+        put_be16(adx4 + 2, coff);
+        adx4[4] = 4u;  /* Type 4 exponential scale */
+        adx4[5] = 18u;
+        adx4[6] = 4u;
+        adx4[7] = 1u;
+        put_be32(adx4 + 8, 44100u);
+        put_be32(adx4 + 12, 64u);
+        put_be16(adx4 + 16, 0u); /* cutoff=0 => coefs=0 -> exact direct nib*scale output! */
+        adx4[18] = 4u;
+        /* Block 0: shift=10 -> scale = 1 << (12-10) = 4, nibbles +1, -1 */
+        put_be16(adx4 + doff, 10u);
+        adx4[doff + 2] = 0x1Fu;
+        /* Block 1: shift=13 (> 12) -> scale = 0 */
+        put_be16(adx4 + doff + 18u, 13u);
+        adx4[doff + 18u + 2] = 0x77u;
+
+        VcriAdx *a4 = vcri_adx_open_mem(adx4, doff + 36u, &err);
+        assert(a4 != NULL && err == VCRI_OK);
+        int16_t p4[64];
+        assert(vcri_adx_read_pcm16(a4, p4, 32u) == 32u);
+        assert(p4[0] == 4);
+        assert(vcri_adx_seek_sample(a4, 32u) == VCRI_OK);
+        assert(vcri_adx_read_pcm16(a4, p4, 32u) == 32u);
+        assert(p4[0] == 0 && p4[1] == 0);
+        vcri_adx_close(a4);
+
+        /* Truncated ADX: header claims 64 samples (2 blocks) but buffer only has 1 block */
+        VcriAdx *atrunc = vcri_adx_open_mem(adx4, doff + 18u, &err);
+        assert(atrunc != NULL && err == VCRI_OK);
+        assert(vcri_adx_read_pcm16(atrunc, p4, 64u) == 32u);
+        assert(vcri_adx_read_pcm16(atrunc, p4, 64u) == 0u);
+        vcri_adx_close(atrunc);
+    }
+
     /* 2. Pack mono ADX v3 + text blob into an AFS v1 archive with filename directory table */
     uint8_t adx_mono[512];
     size_t mono_len = build_test_adx(adx_mono, 1u, 3u, false);
@@ -167,14 +216,20 @@ int main(void) {
     assert(sinfo.valid_mpeg_ps && sinfo.has_video && sinfo.has_audio && sinfo.has_sofdec_tag);
     assert(sinfo.width == 640u && sinfo.height == 480u);
 
-    FILE *mp4_dummy = fopen("/tmp/test_intro.mp4", "wb");
+    const char *tmp = get_tmp_dir();
+    char mp4_path[256];
+    snprintf(mp4_path, sizeof(mp4_path), "%s/test_intro.mp4", tmp);
+    FILE *mp4_dummy = fopen(mp4_path, "wb");
     assert(mp4_dummy != NULL);
     fwrite("ftyp", 1, 4, mp4_dummy);
     fclose(mp4_dummy);
-    char resolved[128] = {0};
-    assert(vcri_sfd_resolve_mp4("movie/test_intro.sfd", "/tmp", resolved, sizeof(resolved)));
-    assert(strcmp(resolved, "/tmp/test_intro.mp4") == 0);
-    remove("/tmp/test_intro.mp4");
+    char resolved[256] = {0};
+    assert(vcri_sfd_resolve_mp4("movie/test_intro.sfd", tmp, resolved, sizeof(resolved)));
+    assert(strcmp(resolved, mp4_path) == 0);
+    /* Too-small output buffer must not truncate-match */
+    char tiny[10] = {0};
+    assert(!vcri_sfd_resolve_mp4("movie/test_intro.sfd", tmp, tiny, sizeof(tiny)));
+    remove(mp4_path);
 
     printf("[PASS] test_vitacri (ADX v3/v4 mono/stereo/loop/seek, AFS v1+dir+ADX stream, SFD probe+MP4 resolver)\n");
     return 0;

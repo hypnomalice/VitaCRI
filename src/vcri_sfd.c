@@ -99,16 +99,16 @@ bool vcri_sfd_resolve_mp4(const char *sfd_path, const char *mp4_dir,
 
     /* 1. Check dedicated mp4_dir/<stem>.mp4 first */
     if (mp4_dir && mp4_dir[0]) {
-        snprintf(out_mp4_path, out_size, "%s/%s.mp4", mp4_dir, stem);
-        if (file_exists(out_mp4_path)) return true;
+        int n = snprintf(out_mp4_path, out_size, "%s/%s.mp4", mp4_dir, stem);
+        if (n > 0 && (size_t)n < out_size && file_exists(out_mp4_path)) return true;
     }
 
     /* 2. Check sibling <dir>/<stem>.mp4 */
     size_t dir_len = (size_t)(base - sfd_path);
-    if (dir_len + stem_len + 5u < out_size) {
+    if (dir_len + stem_len + 5u <= out_size) {
         memcpy(out_mp4_path, sfd_path, dir_len);
-        snprintf(out_mp4_path + dir_len, out_size - dir_len, "%s.mp4", stem);
-        if (file_exists(out_mp4_path)) return true;
+        int n = snprintf(out_mp4_path + dir_len, out_size - dir_len, "%s.mp4", stem);
+        if (n > 0 && (size_t)n < out_size - dir_len && file_exists(out_mp4_path)) return true;
     }
 
     out_mp4_path[0] = '\0';

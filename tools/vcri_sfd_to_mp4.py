@@ -41,13 +41,24 @@ def main() -> int:
 
     inp = Path(args.input)
     out = Path(args.output)
+    if not inp.exists():
+        print(f"ERROR: input path does not exist: {inp}", file=sys.stderr)
+        return 1
     if inp.is_file():
         dst = out if out.suffix.lower() == ".mp4" else (out / (inp.stem + ".mp4"))
         ok = transcode_one(ffmpeg, inp, dst, args.max_width, args.max_height, args.crf)
         print(f"{'OK' if ok else 'FAIL'}: {inp.name} -> {dst}")
         return 0 if ok else 1
 
-    sfds = sorted(inp.rglob("*.sfd")) + sorted(inp.rglob("*.SFD"))
+    seen = set()
+    sfds = []
+    for p in sorted(inp.rglob("*.sfd")) + sorted(inp.rglob("*.SFD")):
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            sfds.append(p)
     if not sfds:
         print(f"No .sfd files found under {inp}")
         return 0

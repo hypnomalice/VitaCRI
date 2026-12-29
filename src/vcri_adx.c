@@ -1,13 +1,49 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_WIN32) && !defined(__vita__)
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <vitacri/vitacri.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#endif
+
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+
+static bool adx_fseek64(FILE *fp, uint64_t offset, int whence) {
+#if defined(_WIN32)
+    return _fseeki64(fp, (__int64)offset, whence) == 0;
+#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    if (offset > (uint64_t)LONG_MAX) return false;
+    return fseek(fp, (long)offset, whence) == 0;
+#else
+    return fseeko(fp, (off_t)offset, whence) == 0;
+#endif
+}
+
+static int64_t adx_ftell64(FILE *fp) {
+#if defined(_WIN32)
+    return (int64_t)_ftelli64(fp);
+#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    return (int64_t)ftell(fp);
+#else
+    return (int64_t)ftello(fp);
+#endif
+}
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -31,10 +67,13 @@ static inline int16_t clamp_s16(int32_t v) {
 struct VcriAdx {
     VcriAdxInfo    info;
     FILE          *fp;
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    SceUID         vita_fd;
+#endif
     const uint8_t *mem;
     VcriAfs       *afs;
     uint32_t       afs_index;
-    size_t         stream_size;
+    uint64_t       stream_size;
 
     uint32_t       samples_per_block;
     int32_t        coef1;
@@ -55,7 +94,7 @@ struct VcriAdx {
     uint16_t       key_cache_val;
 
     /* Buffered sequential file read cursor to skip redundant fseek() */
-    uint32_t       fp_pos;
+    uint64_t       fp_pos;
     bool           fp_pos_valid;
 
     /* Cached decoded block for arbitrary frame-size reads */
@@ -64,20 +103,36 @@ struct VcriAdx {
     bool           block_valid;
 };
 
-static bool adx_read_raw(VcriAdx *adx, uint32_t offset, void *dst, uint32_t len) {
-    if ((size_t)offset > adx->stream_size || (size_t)len > adx->stream_size - (size_t)offset) {
+static bool adx_read_raw(VcriAdx *adx, uint64_t offset, void *dst, uint32_t len) {
+    if (offset > adx->stream_size || (uint64_t)len > adx->stream_size - offset) {
         return false;
     }
     if (adx->mem) {
-        memcpy(dst, adx->mem + offset, len);
+        memcpy(dst, adx->mem + (size_t)offset, len);
         return true;
     }
     if (adx->afs) {
-        return vcri_afs_read(adx->afs, adx->afs_index, dst, len, offset) == (int32_t)len;
+        if (offset > (uint64_t)UINT32_MAX) return false;
+        return vcri_afs_read(adx->afs, adx->afs_index, dst, len, (uint32_t)offset) == (int32_t)len;
     }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    if (adx->vita_fd >= 0) {
+        uint8_t *out = (uint8_t *)dst;
+        uint32_t rem = len;
+        uint64_t cur = offset;
+        while (rem > 0u) {
+            int got = sceIoPread(adx->vita_fd, out, rem, (SceOff)cur);
+            if (got <= 0) return false;
+            out += (uint32_t)got;
+            cur += (uint32_t)got;
+            rem -= (uint32_t)got;
+        }
+        return true;
+    }
+#endif
     if (adx->fp) {
         if (!adx->fp_pos_valid || adx->fp_pos != offset) {
-            if (fseek(adx->fp, (long)offset, SEEK_SET) != 0) {
+            if (!adx_fseek64(adx->fp, offset, SEEK_SET)) {
                 adx->fp_pos_valid = false;
                 return false;
             }
@@ -160,7 +215,7 @@ static bool adx_parse_header(VcriAdx *adx, VcriResult *out_err) {
 
     uint16_t copyright_off = read_be16(hdr + 2);
     uint32_t data_off = (uint32_t)copyright_off + 4u;
-    if (data_off < 20u || data_off > adx->stream_size) {
+    if (data_off < 20u || (uint64_t)data_off > adx->stream_size) {
         if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
         return false;
     }
@@ -228,12 +283,11 @@ static bool adx_parse_header(VcriAdx *adx, VcriResult *out_err) {
 static bool adx_decode_block_pair(VcriAdx *adx, uint32_t block_idx) {
     uint32_t chs = adx->info.channels;
     uint32_t bsz = adx->info.block_size;
-    uint32_t file_off = adx->info.data_offset + block_idx * bsz * chs;
+    uint64_t file_off = (uint64_t)adx->info.data_offset +
+                        (uint64_t)block_idx * (uint64_t)bsz * (uint64_t)chs;
     uint8_t raw[68];
     if (!adx_read_raw(adx, file_off, raw, bsz * chs)) {
-        memset(adx->block_pcm, 0, sizeof(adx->block_pcm));
-        adx->block_idx_cached = block_idx;
-        adx->block_valid = true;
+        adx->block_valid = false;
         return false;
     }
 
@@ -248,7 +302,7 @@ static bool adx_decode_block_pair(VcriAdx *adx, uint32_t block_idx) {
         int32_t scale;
         if (adx->info.encoding_type == 4u) {
             uint32_t shift = (uint32_t)(scale_raw & 0x1FFFu);
-            scale = (shift < 15u) ? (1 << shift) : 16384;
+            scale = (shift <= 12u) ? (1 << (12u - shift)) : 0;
         } else {
             scale = (int32_t)(scale_raw & 0x1FFFu) + 1;
         }
@@ -282,35 +336,59 @@ VcriAdx *vcri_adx_open_file(const char *path, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_INVALID_ARG;
         return NULL;
     }
+
+    VcriAdx *adx = (VcriAdx *)calloc(1, sizeof(VcriAdx));
+    if (!adx) {
+        if (out_err) *out_err = VCRI_ERR_NO_MEM;
+        return NULL;
+    }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    adx->vita_fd = -1;
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    if (sceIoGetstat(path, &st) == 0 && st.st_size > (SceOff)LONG_MAX) {
+        SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+        if (fd < 0) {
+            free(adx);
+            if (out_err) *out_err = VCRI_ERR_IO;
+            return NULL;
+        }
+        adx->vita_fd = fd;
+        adx->stream_size = (uint64_t)st.st_size;
+        if (!adx_parse_header(adx, out_err)) {
+            vcri_adx_close(adx);
+            return NULL;
+        }
+        return adx;
+    }
+#endif
+
     FILE *fp = fopen(path, "rb");
     if (!fp) {
+        free(adx);
         if (out_err) *out_err = VCRI_ERR_IO;
         return NULL;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    setvbuf(fp, NULL, _IOFBF, 16384);
+    if (!adx_fseek64(fp, 0u, SEEK_END)) {
         fclose(fp);
+        free(adx);
         if (out_err) *out_err = VCRI_ERR_IO;
         return NULL;
     }
-    long fsz = ftell(fp);
+    int64_t fsz = adx_ftell64(fp);
     if (fsz < 20) {
         fclose(fp);
+        free(adx);
         if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
         return NULL;
     }
     rewind(fp);
 
-    VcriAdx *adx = (VcriAdx *)calloc(1, sizeof(VcriAdx));
-    if (!adx) {
-        fclose(fp);
-        if (out_err) *out_err = VCRI_ERR_NO_MEM;
-        return NULL;
-    }
-    setvbuf(fp, NULL, _IOFBF, 16384);
     adx->fp = fp;
     adx->fp_pos = 0u;
     adx->fp_pos_valid = true;
-    adx->stream_size = (size_t)fsz;
+    adx->stream_size = (uint64_t)fsz;
     if (!adx_parse_header(adx, out_err)) {
         vcri_adx_close(adx);
         return NULL;
@@ -329,8 +407,11 @@ VcriAdx *vcri_adx_open_mem(const void *data, size_t size, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    adx->vita_fd = -1;
+#endif
     adx->mem = (const uint8_t *)data;
-    adx->stream_size = size;
+    adx->stream_size = (uint64_t)size;
     if (!adx_parse_header(adx, out_err)) {
         vcri_adx_close(adx);
         return NULL;
@@ -351,9 +432,12 @@ VcriAdx *vcri_adx_open_afs(VcriAfs *afs, uint32_t entry_index, VcriResult *out_e
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    adx->vita_fd = -1;
+#endif
     adx->afs = afs;
     adx->afs_index = entry_index;
-    adx->stream_size = ent.size;
+    adx->stream_size = (uint64_t)ent.size;
     if (!adx_parse_header(adx, out_err)) {
         vcri_adx_close(adx);
         return NULL;
@@ -363,6 +447,9 @@ VcriAdx *vcri_adx_open_afs(VcriAfs *afs, uint32_t entry_index, VcriResult *out_e
 
 void vcri_adx_close(VcriAdx *adx) {
     if (!adx) return;
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    if (adx->vita_fd >= 0) sceIoClose(adx->vita_fd);
+#endif
     if (adx->fp) fclose(adx->fp);
     free(adx);
 }
@@ -416,6 +503,16 @@ static void copy_stereo_interleaved(int16_t *dst, const int16_t *l, const int16_
     }
 }
 
+static void adx_wrap_to_loop_start(VcriAdx *adx, uint32_t limit) {
+    uint32_t spb = adx->samples_per_block;
+    if ((limit % spb) != 0u || (adx->info.loop_start_sample % spb) != 0u) {
+        adx->s1[0] = adx->s1[1] = 0;
+        adx->s2[0] = adx->s2[1] = 0;
+    }
+    adx->cur_sample  = adx->info.loop_start_sample;
+    adx->block_valid = false;
+}
+
 uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames) {
     if (!adx || !out_pcm || max_frames == 0u) return 0u;
 
@@ -427,8 +524,7 @@ uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames
         uint32_t limit = adx->loop_override ? adx->info.loop_end_sample : adx->info.total_samples;
         if (adx->cur_sample >= limit) {
             if (adx->loop_override && adx->info.loop_start_sample < limit) {
-                adx->cur_sample = adx->info.loop_start_sample;
-                adx->block_valid = false;
+                adx_wrap_to_loop_start(adx, limit);
             } else {
                 break;
             }
@@ -437,7 +533,9 @@ uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames
         uint32_t blk_idx = adx->cur_sample / spb;
         uint32_t in_blk  = adx->cur_sample % spb;
         if (!adx->block_valid || adx->block_idx_cached != blk_idx) {
-            adx_decode_block_pair(adx, blk_idx);
+            if (!adx_decode_block_pair(adx, blk_idx)) {
+                break;
+            }
         }
 
         uint32_t avail_blk = spb - in_blk;
@@ -449,7 +547,7 @@ uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames
         if (chs == 1u) {
             memcpy(out_pcm + written, adx->block_pcm[0] + in_blk, (size_t)take * sizeof(int16_t));
         } else {
-            copy_stereo_interleaved(out_pcm + written * 2u,
+            copy_stereo_interleaved(out_pcm + (size_t)written * 2u,
                                     adx->block_pcm[0] + in_blk,
                                     adx->block_pcm[1] + in_blk,
                                     take);
@@ -458,8 +556,7 @@ uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames
         written += take;
         adx->cur_sample += take;
         if (adx->loop_override && adx->cur_sample >= limit && adx->info.loop_start_sample < limit) {
-            adx->cur_sample = adx->info.loop_start_sample;
-            adx->block_valid = false;
+            adx_wrap_to_loop_start(adx, limit);
         }
     }
 

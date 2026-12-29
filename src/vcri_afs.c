@@ -1,9 +1,65 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_WIN32) && !defined(__vita__)
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <vitacri/vitacri.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <psp2/kernel/threadmgr.h>
+typedef SceKernelLwMutexWork VcriAfsMtx;
+static bool afs_mtx_init(VcriAfsMtx *m)    { return sceKernelCreateLwMutex(m, "vcri_afs", 0, 0, NULL) >= 0; }
+static void afs_mtx_destroy(VcriAfsMtx *m) { sceKernelDeleteLwMutex(m); }
+static void afs_mtx_lock(VcriAfsMtx *m)    { sceKernelLockLwMutex(m, 1, NULL); }
+static void afs_mtx_unlock(VcriAfsMtx *m)  { sceKernelUnlockLwMutex(m, 1); }
+#elif defined(_WIN32)
+#include <windows.h>
+typedef CRITICAL_SECTION VcriAfsMtx;
+static bool afs_mtx_init(VcriAfsMtx *m)    { InitializeCriticalSection(m); return true; }
+static void afs_mtx_destroy(VcriAfsMtx *m) { DeleteCriticalSection(m); }
+static void afs_mtx_lock(VcriAfsMtx *m)    { EnterCriticalSection(m); }
+static void afs_mtx_unlock(VcriAfsMtx *m)  { LeaveCriticalSection(m); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t VcriAfsMtx;
+static bool afs_mtx_init(VcriAfsMtx *m)    { return pthread_mutex_init(m, NULL) == 0; }
+static void afs_mtx_destroy(VcriAfsMtx *m) { pthread_mutex_destroy(m); }
+static void afs_mtx_lock(VcriAfsMtx *m)    { pthread_mutex_lock(m); }
+static void afs_mtx_unlock(VcriAfsMtx *m)  { pthread_mutex_unlock(m); }
+#endif
+
+static bool afs_fseek64(FILE *fp, uint64_t offset, int whence) {
+#if defined(_WIN32)
+    return _fseeki64(fp, (__int64)offset, whence) == 0;
+#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    if (offset > (uint64_t)LONG_MAX) return false;
+    return fseek(fp, (long)offset, whence) == 0;
+#else
+    return fseeko(fp, (off_t)offset, whence) == 0;
+#endif
+}
+
+static int64_t afs_ftell64(FILE *fp) {
+#if defined(_WIN32)
+    return (int64_t)_ftelli64(fp);
+#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    return (int64_t)ftell(fp);
+#else
+    return (int64_t)ftello(fp);
+#endif
+}
 
 static uint32_t read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -23,31 +79,72 @@ static int strcasecmp_ascii(const char *a, const char *b) {
 }
 
 struct VcriAfs {
-    FILE         *fp;
+    FILE          *fp;
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    SceUID         vita_fd;
+#endif
     const uint8_t *mem;
-    size_t        total_size;
-    VcriAfsEntry *entries;
-    uint32_t      count;
+    uint64_t       total_size;
+    VcriAfsEntry  *entries;
+    uint32_t       count;
+    uint64_t       cur_pos;
+    bool           pos_valid;
+    VcriAfsMtx     mtx;
+    bool           mtx_ok;
 };
 
-static bool afs_read_raw(const VcriAfs *afs, uint32_t offset, void *dst, uint32_t len) {
-    if ((size_t)offset > afs->total_size || (size_t)len > afs->total_size - (size_t)offset) {
+static bool afs_read_raw(VcriAfs *afs, uint64_t offset, void *dst, uint32_t len) {
+    if (offset > afs->total_size || (uint64_t)len > afs->total_size - offset) {
         return false;
     }
     if (afs->mem) {
-        memcpy(dst, afs->mem + offset, len);
+        memcpy(dst, afs->mem + (size_t)offset, len);
         return true;
     }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    if (afs->vita_fd >= 0) {
+        uint8_t *out = (uint8_t *)dst;
+        uint32_t rem = len;
+        uint64_t cur = offset;
+        while (rem > 0u) {
+            int got = sceIoPread(afs->vita_fd, out, rem, (SceOff)cur);
+            if (got <= 0) return false;
+            out += (uint32_t)got;
+            cur += (uint32_t)got;
+            rem -= (uint32_t)got;
+        }
+        return true;
+    }
+#endif
     if (afs->fp) {
-        if (fseek(afs->fp, (long)offset, SEEK_SET) != 0) return false;
-        return fread(dst, 1, len, afs->fp) == len;
+        if (afs->mtx_ok) afs_mtx_lock(&afs->mtx);
+        bool ok = true;
+        if (!afs->pos_valid || afs->cur_pos != offset) {
+            if (!afs_fseek64(afs->fp, offset, SEEK_SET)) {
+                afs->pos_valid = false;
+                ok = false;
+            } else {
+                afs->cur_pos = offset;
+                afs->pos_valid = true;
+            }
+        }
+        if (ok) {
+            if (fread(dst, 1, len, afs->fp) != len) {
+                afs->pos_valid = false;
+                ok = false;
+            } else {
+                afs->cur_pos += len;
+            }
+        }
+        if (afs->mtx_ok) afs_mtx_unlock(&afs->mtx);
+        return ok;
     }
     return false;
 }
 
 static bool afs_parse(VcriAfs *afs, VcriResult *out_err) {
     uint8_t hdr[8];
-    if (!afs_read_raw(afs, 0, hdr, 8)) {
+    if (!afs_read_raw(afs, 0u, hdr, 8u)) {
         if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
         return false;
     }
@@ -62,18 +159,18 @@ static bool afs_parse(VcriAfs *afs, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
         return false;
     }
-    size_t toc_bytes = (size_t)count * 8u;
-    if (8u + toc_bytes > afs->total_size) {
+    uint64_t toc_bytes = (uint64_t)count * 8u;
+    if (afs->total_size < 8u || toc_bytes > afs->total_size - 8u) {
         if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
         return false;
     }
 
-    uint8_t *toc = (uint8_t *)malloc(toc_bytes + 8u);
+    uint8_t *toc = (uint8_t *)malloc((size_t)toc_bytes + 8u);
     if (!toc) {
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return false;
     }
-    size_t read_toc = (8u + toc_bytes + 8u <= afs->total_size) ? (toc_bytes + 8u) : toc_bytes;
+    uint64_t read_toc = (toc_bytes + 8u <= afs->total_size - 8u) ? (toc_bytes + 8u) : toc_bytes;
     if (!afs_read_raw(afs, 8u, toc, (uint32_t)read_toc)) {
         free(toc);
         if (out_err) *out_err = VCRI_ERR_IO;
@@ -90,27 +187,37 @@ static bool afs_parse(VcriAfs *afs, VcriResult *out_err) {
 
     uint32_t first_off = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t off = read_le32(toc + i * 8u);
-        uint32_t sz  = read_le32(toc + i * 8u + 4u);
-        afs->entries[i].index = i;
+        uint32_t off = read_le32(toc + (size_t)i * 8u);
+        uint32_t sz  = read_le32(toc + (size_t)i * 8u + 4u);
+        if ((uint64_t)off > afs->total_size || (uint64_t)sz > afs->total_size - (uint64_t)off) {
+            free(toc);
+            if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
+            return false;
+        }
+        afs->entries[i].index  = i;
         afs->entries[i].offset = off;
-        afs->entries[i].size = sz;
+        afs->entries[i].size   = sz;
         if (off > 0u && off < first_off) first_off = off;
     }
 
     /* Optional filename directory table pointer sits either immediately after the TOC
      * (at 8 + count*8) or at first_off - 8 in some v1 archives. */
-    uint32_t fn_off = 0, fn_len = 0;
+    uint64_t fn_need = (uint64_t)count * 48u;
+    uint32_t fn_off = 0u, fn_len = 0u;
     if (read_toc == toc_bytes + 8u) {
-        fn_off = read_le32(toc + toc_bytes);
-        fn_len = read_le32(toc + toc_bytes + 4u);
+        fn_off = read_le32(toc + (size_t)toc_bytes);
+        fn_len = read_le32(toc + (size_t)toc_bytes + 4u);
     }
-    if ((fn_off == 0u || fn_len < count * 48u) && first_off >= 16u && first_off <= afs->total_size) {
+    if ((fn_off == 0u || (uint64_t)fn_len < fn_need) &&
+        first_off >= 16u && (uint64_t)first_off <= afs->total_size) {
         uint8_t tail_ptr[8];
-        if (afs_read_raw(afs, first_off - 8u, tail_ptr, 8u)) {
+        if (afs_read_raw(afs, (uint64_t)first_off - 8u, tail_ptr, 8u)) {
             uint32_t alt_off = read_le32(tail_ptr);
             uint32_t alt_len = read_le32(tail_ptr + 4u);
-            if (alt_off > 0u && alt_len >= count * 48u && (size_t)alt_off + (size_t)alt_len <= afs->total_size) {
+            if (alt_off > 0u &&
+                (uint64_t)alt_len >= fn_need &&
+                (uint64_t)alt_off <= afs->total_size &&
+                (uint64_t)alt_len <= afs->total_size - (uint64_t)alt_off) {
                 fn_off = alt_off;
                 fn_len = alt_len;
             }
@@ -118,18 +225,27 @@ static bool afs_parse(VcriAfs *afs, VcriResult *out_err) {
     }
     free(toc);
 
-    if (fn_off > 0u && fn_len >= count * 48u && (size_t)fn_off + (size_t)count * 48u <= afs->total_size) {
-        uint8_t rec[48];
-        for (uint32_t i = 0; i < count; i++) {
-            if (!afs_read_raw(afs, fn_off + i * 48u, rec, 48u)) break;
-            memcpy(afs->entries[i].name, rec, 32u);
-            afs->entries[i].name[32] = '\0';
-            afs->entries[i].year   = read_le16(rec + 32u);
-            afs->entries[i].month  = read_le16(rec + 34u);
-            afs->entries[i].day    = read_le16(rec + 36u);
-            afs->entries[i].hour   = read_le16(rec + 38u);
-            afs->entries[i].minute = read_le16(rec + 40u);
-            afs->entries[i].second = read_le16(rec + 42u);
+    if (fn_off > 0u &&
+        (uint64_t)fn_len >= fn_need &&
+        (uint64_t)fn_off <= afs->total_size &&
+        fn_need <= afs->total_size - (uint64_t)fn_off) {
+        /* Bulk read entire filename directory table in 1 read (up to 65536 * 48 = 3 MiB) */
+        uint8_t *fntab = (uint8_t *)malloc((size_t)fn_need);
+        if (fntab) {
+            if (afs_read_raw(afs, (uint64_t)fn_off, fntab, (uint32_t)fn_need)) {
+                for (uint32_t i = 0; i < count; i++) {
+                    const uint8_t *rec = fntab + (size_t)i * 48u;
+                    memcpy(afs->entries[i].name, rec, 32u);
+                    afs->entries[i].name[32] = '\0';
+                    afs->entries[i].year   = read_le16(rec + 32u);
+                    afs->entries[i].month  = read_le16(rec + 34u);
+                    afs->entries[i].day    = read_le16(rec + 36u);
+                    afs->entries[i].hour   = read_le16(rec + 38u);
+                    afs->entries[i].minute = read_le16(rec + 40u);
+                    afs->entries[i].second = read_le16(rec + 42u);
+                }
+            }
+            free(fntab);
         }
     }
     return true;
@@ -141,32 +257,65 @@ VcriAfs *vcri_afs_open_file(const char *path, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_INVALID_ARG;
         return NULL;
     }
+
+    VcriAfs *afs = (VcriAfs *)calloc(1, sizeof(VcriAfs));
+    if (!afs) {
+        if (out_err) *out_err = VCRI_ERR_NO_MEM;
+        return NULL;
+    }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    afs->vita_fd = -1;
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    if (sceIoGetstat(path, &st) == 0 && st.st_size > (SceOff)LONG_MAX) {
+        SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+        if (fd < 0) {
+            free(afs);
+            if (out_err) *out_err = VCRI_ERR_IO;
+            return NULL;
+        }
+        afs->vita_fd = fd;
+        afs->total_size = (uint64_t)st.st_size;
+        if (!afs_parse(afs, out_err)) {
+            vcri_afs_close(afs);
+            return NULL;
+        }
+        return afs;
+    }
+#endif
+
     FILE *fp = fopen(path, "rb");
     if (!fp) {
+        free(afs);
         if (out_err) *out_err = VCRI_ERR_IO;
         return NULL;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    setvbuf(fp, NULL, _IOFBF, 32768);
+    if (!afs_fseek64(fp, 0u, SEEK_END)) {
         fclose(fp);
+        free(afs);
         if (out_err) *out_err = VCRI_ERR_IO;
         return NULL;
     }
-    long fsz = ftell(fp);
+    int64_t fsz = afs_ftell64(fp);
     if (fsz < 8) {
         fclose(fp);
+        free(afs);
         if (out_err) *out_err = VCRI_ERR_BAD_FORMAT;
         return NULL;
     }
     rewind(fp);
 
-    VcriAfs *afs = (VcriAfs *)calloc(1, sizeof(VcriAfs));
-    if (!afs) {
-        fclose(fp);
+    afs->fp = fp;
+    afs->total_size = (uint64_t)fsz;
+    afs->cur_pos = 0u;
+    afs->pos_valid = true;
+    afs->mtx_ok = afs_mtx_init(&afs->mtx);
+    if (!afs->mtx_ok) {
+        vcri_afs_close(afs);
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
-    afs->fp = fp;
-    afs->total_size = (size_t)fsz;
     if (!afs_parse(afs, out_err)) {
         vcri_afs_close(afs);
         return NULL;
@@ -185,8 +334,11 @@ VcriAfs *vcri_afs_open_mem(const void *data, size_t size, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    afs->vita_fd = -1;
+#endif
     afs->mem = (const uint8_t *)data;
-    afs->total_size = size;
+    afs->total_size = (uint64_t)size;
     if (!afs_parse(afs, out_err)) {
         vcri_afs_close(afs);
         return NULL;
@@ -196,7 +348,11 @@ VcriAfs *vcri_afs_open_mem(const void *data, size_t size, VcriResult *out_err) {
 
 void vcri_afs_close(VcriAfs *afs) {
     if (!afs) return;
+#if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
+    if (afs->vita_fd >= 0) sceIoClose(afs->vita_fd);
+#endif
     if (afs->fp) fclose(afs->fp);
+    if (afs->mtx_ok) afs_mtx_destroy(&afs->mtx);
     free(afs->entries);
     free(afs);
 }
@@ -228,7 +384,8 @@ int32_t vcri_afs_read(VcriAfs *afs, uint32_t index, void *dst, uint32_t length, 
     const VcriAfsEntry *e = &afs->entries[index];
     if (offset >= e->size) return 0;
     if (length > e->size - offset) length = e->size - offset;
+    if (length > (uint32_t)INT32_MAX) length = (uint32_t)INT32_MAX;
     if (length == 0u) return 0;
-    if (!afs_read_raw(afs, e->offset + offset, dst, length)) return VCRI_ERR_IO;
+    if (!afs_read_raw(afs, (uint64_t)e->offset + (uint64_t)offset, dst, length)) return VCRI_ERR_IO;
     return (int32_t)length;
 }

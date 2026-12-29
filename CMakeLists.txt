@@ -36,7 +36,10 @@ target_compile_options(VitaCRI PRIVATE
     -mcpu=cortex-a9 -mfpu=neon
 )
 
-target_link_libraries(VitaCRI PUBLIC m)
+target_link_libraries(VitaCRI PUBLIC
+    SceLibKernel_stub
+    m
+)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
