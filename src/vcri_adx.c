@@ -45,11 +45,18 @@ struct VcriAdx {
     bool           loop_override;
     uint32_t       cur_sample;
 
-    /* Optional XOR key decryption state (Type 8/9) */
+    /* Optional XOR key decryption state (Type 8/9) with O(1) rolling cursor */
     bool           has_key;
     uint16_t       key_start;
     uint16_t       key_mult;
     uint16_t       key_add;
+    bool           key_cache_valid;
+    uint32_t       key_cache_seq;
+    uint16_t       key_cache_val;
+
+    /* Buffered sequential file read cursor to skip redundant fseek() */
+    uint32_t       fp_pos;
+    bool           fp_pos_valid;
 
     /* Cached decoded block for arbitrary frame-size reads */
     int16_t        block_pcm[2][64];
@@ -57,7 +64,7 @@ struct VcriAdx {
     bool           block_valid;
 };
 
-static bool adx_read_raw(const VcriAdx *adx, uint32_t offset, void *dst, uint32_t len) {
+static bool adx_read_raw(VcriAdx *adx, uint32_t offset, void *dst, uint32_t len) {
     if ((size_t)offset > adx->stream_size || (size_t)len > adx->stream_size - (size_t)offset) {
         return false;
     }
@@ -69,8 +76,20 @@ static bool adx_read_raw(const VcriAdx *adx, uint32_t offset, void *dst, uint32_
         return vcri_afs_read(adx->afs, adx->afs_index, dst, len, offset) == (int32_t)len;
     }
     if (adx->fp) {
-        if (fseek(adx->fp, (long)offset, SEEK_SET) != 0) return false;
-        return fread(dst, 1, len, adx->fp) == len;
+        if (!adx->fp_pos_valid || adx->fp_pos != offset) {
+            if (fseek(adx->fp, (long)offset, SEEK_SET) != 0) {
+                adx->fp_pos_valid = false;
+                return false;
+            }
+            adx->fp_pos = offset;
+            adx->fp_pos_valid = true;
+        }
+        if (fread(dst, 1, len, adx->fp) != len) {
+            adx->fp_pos_valid = false;
+            return false;
+        }
+        adx->fp_pos += len;
+        return true;
     }
     return false;
 }
@@ -90,12 +109,39 @@ static void adx_compute_coefs(uint16_t cutoff, uint32_t sr, int32_t *out_c1, int
     *out_c2 = (int32_t)floor(-(c * c) * 4096.0);
 }
 
-static uint16_t adx_key_for_block(const VcriAdx *adx, uint32_t block_seq) {
-    uint32_t k = adx->key_start;
-    for (uint32_t i = 0; i < block_seq; i++) {
-        k = (k * (uint32_t)adx->key_mult + (uint32_t)adx->key_add) & 0x7FFFu;
+static uint16_t adx_key_for_block(VcriAdx *adx, uint32_t block_seq) {
+    /* Fast O(1) incremental path for sequential playback */
+    if (adx->key_cache_valid) {
+        if (block_seq == adx->key_cache_seq) {
+            return adx->key_cache_val;
+        }
+        if (block_seq == adx->key_cache_seq + 1u) {
+            uint32_t k = ((uint32_t)adx->key_cache_val * (uint32_t)adx->key_mult +
+                          (uint32_t)adx->key_add) & 0x7FFFu;
+            adx->key_cache_seq = block_seq;
+            adx->key_cache_val = (uint16_t)k;
+            return (uint16_t)k;
+        }
     }
-    return (uint16_t)k;
+    /* O(log N) affine exponentiation: x_{n+1} = (a * x_n + c) mod 32768 */
+    uint32_t a = adx->key_mult & 0x7FFFu;
+    uint32_t c = adx->key_add  & 0x7FFFu;
+    uint32_t ra = 1u, rc = 0u;
+    uint32_t n = block_seq;
+    while (n > 0u) {
+        if (n & 1u) {
+            ra = (ra * a) & 0x7FFFu;
+            rc = (rc * a + c) & 0x7FFFu;
+        }
+        c = (c * (a + 1u)) & 0x7FFFu;
+        a = (a * a) & 0x7FFFu;
+        n >>= 1;
+    }
+    uint16_t k = (uint16_t)((ra * (uint32_t)adx->key_start + rc) & 0x7FFFu);
+    adx->key_cache_valid = true;
+    adx->key_cache_seq   = block_seq;
+    adx->key_cache_val   = k;
+    return k;
 }
 
 static bool adx_parse_header(VcriAdx *adx, VcriResult *out_err) {
@@ -260,7 +306,10 @@ VcriAdx *vcri_adx_open_file(const char *path, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+    setvbuf(fp, NULL, _IOFBF, 16384);
     adx->fp = fp;
+    adx->fp_pos = 0u;
+    adx->fp_pos_valid = true;
     adx->stream_size = (size_t)fsz;
     if (!adx_parse_header(adx, out_err)) {
         vcri_adx_close(adx);
@@ -324,6 +373,7 @@ void vcri_adx_set_key(VcriAdx *adx, uint16_t start, uint16_t mult, uint16_t add)
     adx->key_start = start & 0x7FFFu;
     adx->key_mult  = mult & 0x7FFFu;
     adx->key_add   = add & 0x7FFFu;
+    adx->key_cache_valid = false;
     adx->block_valid = false;
 }
 
