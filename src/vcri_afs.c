@@ -18,12 +18,6 @@
 #if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
-#include <psp2/kernel/threadmgr.h>
-typedef SceKernelLwMutexWork VcriAfsMtx;
-static bool afs_mtx_init(VcriAfsMtx *m)    { return sceKernelCreateLwMutex(m, "vcri_afs", 0, 0, NULL) >= 0; }
-static void afs_mtx_destroy(VcriAfsMtx *m) { sceKernelDeleteLwMutex(m); }
-static void afs_mtx_lock(VcriAfsMtx *m)    { sceKernelLockLwMutex(m, 1, NULL); }
-static void afs_mtx_unlock(VcriAfsMtx *m)  { sceKernelUnlockLwMutex(m, 1); }
 #elif defined(_WIN32)
 #include <windows.h>
 typedef CRITICAL_SECTION VcriAfsMtx;
@@ -40,12 +34,10 @@ static void afs_mtx_lock(VcriAfsMtx *m)    { pthread_mutex_lock(m); }
 static void afs_mtx_unlock(VcriAfsMtx *m)  { pthread_mutex_unlock(m); }
 #endif
 
+#if !defined(__vita__) || defined(VITACRI_HOST_ONLY)
 static bool afs_fseek64(FILE *fp, uint64_t offset, int whence) {
 #if defined(_WIN32)
     return _fseeki64(fp, (__int64)offset, whence) == 0;
-#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
-    if (offset > (uint64_t)LONG_MAX) return false;
-    return fseek(fp, (long)offset, whence) == 0;
 #else
     return fseeko(fp, (off_t)offset, whence) == 0;
 #endif
@@ -54,12 +46,11 @@ static bool afs_fseek64(FILE *fp, uint64_t offset, int whence) {
 static int64_t afs_ftell64(FILE *fp) {
 #if defined(_WIN32)
     return (int64_t)_ftelli64(fp);
-#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
-    return (int64_t)ftell(fp);
 #else
     return (int64_t)ftello(fp);
 #endif
 }
+#endif
 
 static uint32_t read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -78,6 +69,15 @@ static int strcasecmp_ascii(const char *a, const char *b) {
     return tolower((unsigned char)*a) - tolower((unsigned char)*b);
 }
 
+static uint32_t hash_name_ci(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint32_t)(unsigned char)tolower((unsigned char)*s++);
+        h *= 16777619u;
+    }
+    return h;
+}
+
 struct VcriAfs {
     FILE          *fp;
 #if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
@@ -87,11 +87,51 @@ struct VcriAfs {
     uint64_t       total_size;
     VcriAfsEntry  *entries;
     uint32_t       count;
+    /* O(1) open-addressed case-insensitive hash table for vcri_afs_find */
+    uint32_t      *ht_slots;
+    uint32_t       ht_mask;
     uint64_t       cur_pos;
     bool           pos_valid;
+#if !defined(__vita__) || defined(VITACRI_HOST_ONLY)
     VcriAfsMtx     mtx;
     bool           mtx_ok;
+#endif
 };
+
+static void afs_build_name_hash(VcriAfs *afs) {
+    uint32_t named = 0u;
+    for (uint32_t i = 0; i < afs->count; i++) {
+        if (afs->entries[i].name[0]) named++;
+    }
+    if (named == 0u) return;
+
+    uint32_t cap = 16u;
+    while (cap < named * 2u && cap < 0x40000000u) cap <<= 1;
+    uint32_t *slots = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+    if (!slots) return;
+    for (uint32_t i = 0; i < cap; i++) slots[i] = UINT32_MAX;
+
+    uint32_t mask = cap - 1u;
+    for (uint32_t i = 0; i < afs->count; i++) {
+        const char *name = afs->entries[i].name;
+        if (!name[0]) continue;
+        uint32_t pos = hash_name_ci(name) & mask;
+        for (uint32_t probe = 0; probe < cap; probe++) {
+            uint32_t cur = slots[pos];
+            if (cur == UINT32_MAX) {
+                slots[pos] = i;
+                break;
+            }
+            /* Preserve first occurrence on duplicate names */
+            if (strcasecmp_ascii(afs->entries[cur].name, name) == 0) {
+                break;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    }
+    afs->ht_slots = slots;
+    afs->ht_mask  = mask;
+}
 
 static bool afs_read_raw(VcriAfs *afs, uint64_t offset, void *dst, uint32_t len) {
     if (offset > afs->total_size || (uint64_t)len > afs->total_size - offset) {
@@ -115,7 +155,7 @@ static bool afs_read_raw(VcriAfs *afs, uint64_t offset, void *dst, uint32_t len)
         }
         return true;
     }
-#endif
+#else
     if (afs->fp) {
         if (afs->mtx_ok) afs_mtx_lock(&afs->mtx);
         bool ok = true;
@@ -139,6 +179,7 @@ static bool afs_read_raw(VcriAfs *afs, uint64_t offset, void *dst, uint32_t len)
         if (afs->mtx_ok) afs_mtx_unlock(&afs->mtx);
         return ok;
     }
+#endif
     return false;
 }
 
@@ -244,6 +285,7 @@ static bool afs_parse(VcriAfs *afs, VcriResult *out_err) {
                     afs->entries[i].minute = read_le16(rec + 40u);
                     afs->entries[i].second = read_le16(rec + 42u);
                 }
+                afs_build_name_hash(afs);
             }
             free(fntab);
         }
@@ -264,26 +306,26 @@ VcriAfs *vcri_afs_open_file(const char *path, VcriResult *out_err) {
         return NULL;
     }
 #if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
-    afs->vita_fd = -1;
-    SceIoStat st;
-    memset(&st, 0, sizeof(st));
-    if (sceIoGetstat(path, &st) == 0 && st.st_size > (SceOff)LONG_MAX) {
-        SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-        if (fd < 0) {
-            free(afs);
-            if (out_err) *out_err = VCRI_ERR_IO;
-            return NULL;
-        }
-        afs->vita_fd = fd;
-        afs->total_size = (uint64_t)st.st_size;
-        if (!afs_parse(afs, out_err)) {
-            vcri_afs_close(afs);
-            return NULL;
-        }
-        return afs;
+    /* Always use native SceUID + stateless sceIoPread on Vita (no FILE*, no afs->mtx!) */
+    afs->vita_fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (afs->vita_fd < 0) {
+        free(afs);
+        if (out_err) *out_err = VCRI_ERR_IO;
+        return NULL;
     }
-#endif
-
+    SceOff fsz = sceIoLseek(afs->vita_fd, 0, SCE_SEEK_END);
+    if (fsz < 8) {
+        vcri_afs_close(afs);
+        if (out_err) *out_err = (fsz < 0) ? VCRI_ERR_IO : VCRI_ERR_BAD_FORMAT;
+        return NULL;
+    }
+    afs->total_size = (uint64_t)fsz;
+    if (!afs_parse(afs, out_err)) {
+        vcri_afs_close(afs);
+        return NULL;
+    }
+    return afs;
+#else
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         free(afs);
@@ -321,6 +363,7 @@ VcriAfs *vcri_afs_open_file(const char *path, VcriResult *out_err) {
         return NULL;
     }
     return afs;
+#endif
 }
 
 VcriAfs *vcri_afs_open_mem(const void *data, size_t size, VcriResult *out_err) {
@@ -352,7 +395,10 @@ void vcri_afs_close(VcriAfs *afs) {
     if (afs->vita_fd >= 0) sceIoClose(afs->vita_fd);
 #endif
     if (afs->fp) fclose(afs->fp);
+#if !defined(__vita__) || defined(VITACRI_HOST_ONLY)
     if (afs->mtx_ok) afs_mtx_destroy(&afs->mtx);
+#endif
+    free(afs->ht_slots);
     free(afs->entries);
     free(afs);
 }
@@ -370,6 +416,19 @@ VcriResult vcri_afs_stat(const VcriAfs *afs, uint32_t index, VcriAfsEntry *out_e
 
 int32_t vcri_afs_find(const VcriAfs *afs, const char *name) {
     if (!afs || !name || !name[0]) return -1;
+    if (afs->ht_slots) {
+        uint32_t mask = afs->ht_mask;
+        uint32_t pos = hash_name_ci(name) & mask;
+        for (uint32_t probe = 0; probe <= mask; probe++) {
+            uint32_t idx = afs->ht_slots[pos];
+            if (idx == UINT32_MAX) return -1;
+            if (strcasecmp_ascii(afs->entries[idx].name, name) == 0) {
+                return (int32_t)idx;
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return -1;
+    }
     for (uint32_t i = 0; i < afs->count; i++) {
         if (afs->entries[i].name[0] && strcasecmp_ascii(afs->entries[i].name, name) == 0) {
             return (int32_t)i;

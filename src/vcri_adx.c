@@ -24,12 +24,10 @@
 #include <arm_neon.h>
 #endif
 
+#if !defined(__vita__) || defined(VITACRI_HOST_ONLY)
 static bool adx_fseek64(FILE *fp, uint64_t offset, int whence) {
 #if defined(_WIN32)
     return _fseeki64(fp, (__int64)offset, whence) == 0;
-#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
-    if (offset > (uint64_t)LONG_MAX) return false;
-    return fseek(fp, (long)offset, whence) == 0;
 #else
     return fseeko(fp, (off_t)offset, whence) == 0;
 #endif
@@ -38,12 +36,11 @@ static bool adx_fseek64(FILE *fp, uint64_t offset, int whence) {
 static int64_t adx_ftell64(FILE *fp) {
 #if defined(_WIN32)
     return (int64_t)_ftelli64(fp);
-#elif defined(__vita__) && !defined(VITACRI_HOST_ONLY)
-    return (int64_t)ftell(fp);
 #else
     return (int64_t)ftello(fp);
 #endif
 }
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -59,10 +56,18 @@ static uint32_t read_be32(const uint8_t *p) {
 }
 
 static inline int16_t clamp_s16(int32_t v) {
+#if defined(__ARM_ARCH) && (__ARM_ARCH >= 6) && defined(__GNUC__)
+    int32_t out;
+    __asm__("ssat %0, #16, %1" : "=r"(out) : "r"(v));
+    return (int16_t)out;
+#else
     if (v > 32767) return 32767;
     if (v < -32768) return -32768;
     return (int16_t)v;
+#endif
 }
+
+#define VCRI_ADX_IOBUF_SIZE 16384u
 
 struct VcriAdx {
     VcriAdxInfo    info;
@@ -97,20 +102,27 @@ struct VcriAdx {
     uint64_t       fp_pos;
     bool           fp_pos_valid;
 
+    /* 16 KiB 64-byte-aligned per-stream read-ahead buffer (kills 36B syscalls & AFS seek thrashing) */
+    uint8_t       *io_buf;
+    uint64_t       io_buf_off;
+    uint32_t       io_buf_len;
+    uint8_t        io_buf_raw[VCRI_ADX_IOBUF_SIZE + 64u];
+
     /* Cached decoded block for arbitrary frame-size reads */
     int16_t        block_pcm[2][64];
     uint32_t       block_idx_cached;
     bool           block_valid;
 };
 
-static bool adx_read_raw(VcriAdx *adx, uint64_t offset, void *dst, uint32_t len) {
-    if (offset > adx->stream_size || (uint64_t)len > adx->stream_size - offset) {
-        return false;
-    }
-    if (adx->mem) {
-        memcpy(dst, adx->mem + (size_t)offset, len);
-        return true;
-    }
+static void adx_init_iobuf(VcriAdx *adx) {
+    uintptr_t p = (uintptr_t)adx->io_buf_raw;
+    uintptr_t aligned = (p + 63u) & ~(uintptr_t)63u;
+    adx->io_buf = (uint8_t *)aligned;
+    adx->io_buf_off = 0u;
+    adx->io_buf_len = 0u;
+}
+
+static bool adx_read_uncached(VcriAdx *adx, uint64_t offset, void *dst, uint32_t len) {
     if (adx->afs) {
         if (offset > (uint64_t)UINT32_MAX) return false;
         return vcri_afs_read(adx->afs, adx->afs_index, dst, len, (uint32_t)offset) == (int32_t)len;
@@ -129,7 +141,7 @@ static bool adx_read_raw(VcriAdx *adx, uint64_t offset, void *dst, uint32_t len)
         }
         return true;
     }
-#endif
+#else
     if (adx->fp) {
         if (!adx->fp_pos_valid || adx->fp_pos != offset) {
             if (!adx_fseek64(adx->fp, offset, SEEK_SET)) {
@@ -146,7 +158,44 @@ static bool adx_read_raw(VcriAdx *adx, uint64_t offset, void *dst, uint32_t len)
         adx->fp_pos += len;
         return true;
     }
+#endif
     return false;
+}
+
+static bool adx_read_raw(VcriAdx *adx, uint64_t offset, void *dst, uint32_t len) {
+    if (offset > adx->stream_size || (uint64_t)len > adx->stream_size - offset) {
+        return false;
+    }
+    if (len == 0u) return true;
+    if (adx->mem) {
+        memcpy(dst, adx->mem + (size_t)offset, len);
+        return true;
+    }
+    /* Fast hit in 16 KiB per-stream read-ahead buffer */
+    if (adx->io_buf_len > 0u &&
+        offset >= adx->io_buf_off &&
+        offset - adx->io_buf_off <= (uint64_t)adx->io_buf_len &&
+        (uint64_t)len <= (uint64_t)adx->io_buf_len - (offset - adx->io_buf_off)) {
+        memcpy(dst, adx->io_buf + (size_t)(offset - adx->io_buf_off), len);
+        return true;
+    }
+    /* Large read larger than buffer bypasses read-ahead */
+    if (len >= VCRI_ADX_IOBUF_SIZE) {
+        return adx_read_uncached(adx, offset, dst, len);
+    }
+    /* Refill read-ahead window starting at offset */
+    uint64_t avail_stream = adx->stream_size - offset;
+    uint32_t to_fetch = (avail_stream > (uint64_t)VCRI_ADX_IOBUF_SIZE)
+                      ? VCRI_ADX_IOBUF_SIZE
+                      : (uint32_t)avail_stream;
+    if (!adx_read_uncached(adx, offset, adx->io_buf, to_fetch)) {
+        adx->io_buf_len = 0u;
+        return false;
+    }
+    adx->io_buf_off = offset;
+    adx->io_buf_len = to_fetch;
+    memcpy(dst, adx->io_buf, len);
+    return true;
 }
 
 static void adx_compute_coefs(uint16_t cutoff, uint32_t sr, int32_t *out_c1, int32_t *out_c2) {
@@ -292,6 +341,9 @@ static bool adx_decode_block_pair(VcriAdx *adx, uint32_t block_idx) {
     }
 
     uint32_t spb = adx->samples_per_block;
+    uint32_t nbytes = spb >> 1;
+    int32_t c1 = adx->coef1;
+    int32_t c2 = adx->coef2;
     for (uint32_t c = 0; c < chs; c++) {
         const uint8_t *blk = raw + c * bsz;
         uint16_t scale_raw = read_be16(blk);
@@ -310,16 +362,25 @@ static bool adx_decode_block_pair(VcriAdx *adx, uint32_t block_idx) {
         int32_t s1 = adx->s1[c];
         int32_t s2 = adx->s2[c];
         int16_t *dst = adx->block_pcm[c];
+        const uint8_t *p = blk + 2u;
 
-        for (uint32_t i = 0; i < spb; i++) {
-            uint8_t byte = blk[2u + (i >> 1)];
-            int32_t nib = ((i & 1u) == 0u) ? (int32_t)(byte >> 4) : (int32_t)(byte & 0x0Fu);
-            if (nib >= 8) nib -= 16;
-            int32_t pred = (adx->coef1 * s1 + adx->coef2 * s2) >> 12;
-            int16_t out = clamp_s16(nib * scale + pred);
-            dst[i] = out;
+        /* Unrolled 2 nibbles/byte with branchless sign-extend & SSAT clamp */
+        for (uint32_t b = 0; b < nbytes; b++) {
+            uint8_t byte = p[b];
+            int32_t hi = ((int32_t)(byte >> 4) ^ 8) - 8;
+            int32_t lo = ((int32_t)(byte & 0x0Fu) ^ 8) - 8;
+
+            int32_t pred0 = (c1 * s1 + c2 * s2) >> 12;
+            int16_t out0  = clamp_s16(hi * scale + pred0);
+            *dst++ = out0;
             s2 = s1;
-            s1 = out;
+            s1 = out0;
+
+            int32_t pred1 = (c1 * s1 + c2 * s2) >> 12;
+            int16_t out1  = clamp_s16(lo * scale + pred1);
+            *dst++ = out1;
+            s2 = s1;
+            s1 = out1;
         }
         adx->s1[c] = s1;
         adx->s2[c] = s2;
@@ -342,27 +403,28 @@ VcriAdx *vcri_adx_open_file(const char *path, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+    adx_init_iobuf(adx);
 #if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
-    adx->vita_fd = -1;
-    SceIoStat st;
-    memset(&st, 0, sizeof(st));
-    if (sceIoGetstat(path, &st) == 0 && st.st_size > (SceOff)LONG_MAX) {
-        SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-        if (fd < 0) {
-            free(adx);
-            if (out_err) *out_err = VCRI_ERR_IO;
-            return NULL;
-        }
-        adx->vita_fd = fd;
-        adx->stream_size = (uint64_t)st.st_size;
-        if (!adx_parse_header(adx, out_err)) {
-            vcri_adx_close(adx);
-            return NULL;
-        }
-        return adx;
+    /* Always use native SceUID + sceIoPread on Vita (never FILE*): stateless & >2 GiB safe */
+    adx->vita_fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (adx->vita_fd < 0) {
+        free(adx);
+        if (out_err) *out_err = VCRI_ERR_IO;
+        return NULL;
     }
-#endif
-
+    SceOff fsz = sceIoLseek(adx->vita_fd, 0, SCE_SEEK_END);
+    if (fsz < 20) {
+        vcri_adx_close(adx);
+        if (out_err) *out_err = (fsz < 0) ? VCRI_ERR_IO : VCRI_ERR_BAD_FORMAT;
+        return NULL;
+    }
+    adx->stream_size = (uint64_t)fsz;
+    if (!adx_parse_header(adx, out_err)) {
+        vcri_adx_close(adx);
+        return NULL;
+    }
+    return adx;
+#else
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         free(adx);
@@ -394,6 +456,7 @@ VcriAdx *vcri_adx_open_file(const char *path, VcriResult *out_err) {
         return NULL;
     }
     return adx;
+#endif
 }
 
 VcriAdx *vcri_adx_open_mem(const void *data, size_t size, VcriResult *out_err) {
@@ -407,6 +470,7 @@ VcriAdx *vcri_adx_open_mem(const void *data, size_t size, VcriResult *out_err) {
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+    adx_init_iobuf(adx);
 #if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
     adx->vita_fd = -1;
 #endif
@@ -432,6 +496,7 @@ VcriAdx *vcri_adx_open_afs(VcriAfs *afs, uint32_t entry_index, VcriResult *out_e
         if (out_err) *out_err = VCRI_ERR_NO_MEM;
         return NULL;
     }
+    adx_init_iobuf(adx);
 #if defined(__vita__) && !defined(VITACRI_HOST_ONLY)
     adx->vita_fd = -1;
 #endif
@@ -505,7 +570,9 @@ static void copy_stereo_interleaved(int16_t *dst, const int16_t *l, const int16_
 
 static void adx_wrap_to_loop_start(VcriAdx *adx, uint32_t limit) {
     uint32_t spb = adx->samples_per_block;
-    if ((limit % spb) != 0u || (adx->info.loop_start_sample % spb) != 0u) {
+    uint32_t lim_rem = (spb == 32u) ? (limit & 31u) : (limit % spb);
+    uint32_t st_rem  = (spb == 32u) ? (adx->info.loop_start_sample & 31u) : (adx->info.loop_start_sample % spb);
+    if (lim_rem != 0u || st_rem != 0u) {
         adx->s1[0] = adx->s1[1] = 0;
         adx->s2[0] = adx->s2[1] = 0;
     }
@@ -517,6 +584,7 @@ uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames
     if (!adx || !out_pcm || max_frames == 0u) return 0u;
 
     uint32_t spb = adx->samples_per_block;
+    bool spb32 = (spb == 32u);
     uint32_t chs = adx->info.channels;
     uint32_t written = 0u;
 
@@ -530,8 +598,8 @@ uint32_t vcri_adx_read_pcm16(VcriAdx *adx, int16_t *out_pcm, uint32_t max_frames
             }
         }
 
-        uint32_t blk_idx = adx->cur_sample / spb;
-        uint32_t in_blk  = adx->cur_sample % spb;
+        uint32_t blk_idx = spb32 ? (adx->cur_sample >> 5) : (adx->cur_sample / spb);
+        uint32_t in_blk  = spb32 ? (adx->cur_sample & 31u) : (adx->cur_sample % spb);
         if (!adx->block_valid || adx->block_idx_cached != blk_idx) {
             if (!adx_decode_block_pair(adx, blk_idx)) {
                 break;

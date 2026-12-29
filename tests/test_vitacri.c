@@ -195,6 +195,64 @@ int main(void) {
     int16_t mono_pcm[128];
     assert(vcri_adx_read_pcm16(afs_adx, mono_pcm, 128u) == 128u);
     vcri_adx_close(afs_adx);
+    /* 2b. Buffered ADX file read spanning multiple 16 KiB read-ahead refills (>20 KiB file) */
+    {
+        uint32_t num_blocks = 600u; /* 600 * 2ch * 18B = 21,600 bytes (> 16 KiB read-ahead buffer) */
+        uint16_t coff = 0x3Cu;
+        uint32_t doff = (uint32_t)coff + 4u;
+        size_t big_sz = doff + (size_t)num_blocks * 2u * 18u;
+        uint8_t *big = (uint8_t *)calloc(1, big_sz);
+        assert(big != NULL);
+        put_be16(big + 0, 0x8000u);
+        put_be16(big + 2, coff);
+        big[4] = 3u; big[5] = 18u; big[6] = 4u; big[7] = 2u;
+        put_be32(big + 8, 44100u);
+        put_be32(big + 12, num_blocks * 32u);
+        put_be16(big + 16, 500u);
+        big[18] = 4u;
+        memcpy(big + coff - 2u, "(c)CRI", 6);
+        for (uint32_t b = 0; b < num_blocks; b++) {
+            for (uint32_t c = 0; c < 2u; c++) {
+                uint8_t *blk = big + doff + (size_t)(b * 2u + c) * 18u;
+                put_be16(blk, (uint16_t)(50u + (b & 63u) + c * 10u));
+                for (uint32_t i = 0; i < 16u; i++) blk[2u + i] = (uint8_t)(((b + i) & 1u) ? 0x3Du : 0x5Bu);
+            }
+        }
+        const char *tmp = get_tmp_dir();
+        char adx_path[256];
+        snprintf(adx_path, sizeof(adx_path), "%s/test_vitacri_big.adx", tmp);
+        FILE *fp = fopen(adx_path, "wb");
+        assert(fp != NULL && fwrite(big, 1, big_sz, fp) == big_sz);
+        fclose(fp);
+
+        VcriAdx *amem  = vcri_adx_open_mem(big, big_sz, &err);
+        VcriAdx *afile = vcri_adx_open_file(adx_path, &err);
+        assert(amem != NULL && afile != NULL);
+
+        int16_t pm[137 * 2], pf[137 * 2];
+        uint32_t total_got = 0u;
+        while (total_got < num_blocks * 32u) {
+            uint32_t gm = vcri_adx_read_pcm16(amem, pm, 137u);
+            uint32_t gf = vcri_adx_read_pcm16(afile, pf, 137u);
+            assert(gm == gf && gm > 0u);
+            assert(memcmp(pm, pf, (size_t)gm * 2u * sizeof(int16_t)) == 0);
+            total_got += gm;
+        }
+        assert(total_got == num_blocks * 32u);
+        /* Seek backward across read-ahead window and verify exact match */
+        assert(vcri_adx_seek_sample(amem, 1234u) == VCRI_OK);
+        assert(vcri_adx_seek_sample(afile, 1234u) == VCRI_OK);
+        assert(vcri_adx_read_pcm16(amem, pm, 100u) == 100u);
+        assert(vcri_adx_read_pcm16(afile, pf, 100u) == 100u);
+        assert(memcmp(pm, pf, 100u * 2u * sizeof(int16_t)) == 0);
+
+        vcri_adx_close(amem);
+        vcri_adx_close(afile);
+        remove(adx_path);
+        free(big);
+    }
+
+    assert(vcri_afs_find(afs, "nonexistent.bin") == -1);
     vcri_afs_close(afs);
 
     /* 3. Synthetic SFD MPEG-PS probe + MP4 sidecar resolver */
